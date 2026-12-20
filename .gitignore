@@ -1,0 +1,25 @@
+# 构建产物
+cpp/*.exe
+cpp/*.o
+cpp/shot.exe
+*.exe
+
+# 本地凭证与运行数据（含隐私，禁止提交）
+cpp/luogu.txt
+cpp/token.txt
+cpp/config.ini
+cpp/credit_history.csv
+cpp/logs/
+cpp/shot_err.txt
+logs/
+token.json
+config.json
+
+# 旧版 Node 实现，不随仓库发布
+/checkin.js
+/签到.bat
+/build.bat
+
+# 编辑器 / 上传目录
+.vscode/
+.uploads/
