@@ -1019,6 +1019,7 @@ struct AttemptResult {
   long credits = 0;
   bool traveling = false;     // 仅 Buddy 用：伙伴是否在路上
   bool limitReached = false;  // 仅 Buddy 用：今日是否已派过
+  bool rateLimited = false;   // 被服务端限流（Too Many Requests / 429）
   std::wstring summary;
   std::wstring detail;
 };
@@ -1034,6 +1035,15 @@ static bool IsAuthFailure(const HttpResult& r) {
   long code = -1;
   if (r.status == 401) return true;
   return JsonLong(r.body, "code", code) && code == 1001;
+}
+
+// 服务端限流：HTTP 429 / code 3004 / 文案 Too Many Requests
+static bool IsRateLimited(const HttpResult& r) {
+  if (r.status == 429) return true;
+  long code = -1;
+  if (JsonLong(r.body, "code", code) && code == 3004) return true;
+  return r.body.find("Too Many Requests") != std::string::npos ||
+         r.body.find("too many requests") != std::string::npos;
 }
 
 static AttemptResult RunAttempt(const std::wstring& deviceId, const std::wstring& appVersion) {
@@ -1080,6 +1090,7 @@ static AttemptResult RunAttempt(const std::wstring& deviceId, const std::wstring
     wchar_t buf[128];
     swprintf(buf, 128, L"查询状态失败：HTTP %lu，code=%ld", st.status, code);
     res.summary = buf;
+    res.rateLimited = IsRateLimited(st);
     res.detail = Utf8ToWide(st.body.substr(0, 200));
     LogLine(L"失败：" + res.summary);
     return res;
@@ -1141,6 +1152,7 @@ static AttemptResult RunAttempt(const std::wstring& deviceId, const std::wstring
   std::string msg;
   JsonString(claim.body, "message", msg);
   res.summary = L"签到失败" + (msg.empty() ? L"" : L"：" + Utf8ToWide(msg));
+  res.rateLimited = IsRateLimited(claim);
   res.detail = Utf8ToWide(claim.body.substr(0, 200));
   LogLine(res.summary + L"（" + res.detail + L"）");
   return res;
@@ -1192,6 +1204,7 @@ static AttemptResult RunWorkBuddyAttempt() {
     wchar_t buf[128];
     swprintf(buf, 128, L"查询状态失败：HTTP %lu，code=%ld", st.status, code);
     res.summary = buf;
+    res.rateLimited = IsRateLimited(st);
     res.detail = Utf8ToWide(st.body.substr(0, 200));
     LogLine(L"[WB] 失败：" + res.summary + L"（" + res.detail + L"）");
     return res;
@@ -1257,6 +1270,7 @@ static AttemptResult RunWorkBuddyAttempt() {
   JsonString(claim.body, "msg", msg);
   if (msg.empty()) JsonString(claim.body, "message", msg);
   res.summary = L"签到失败" + (msg.empty() ? L"" : L"：" + Utf8ToWide(msg));
+  res.rateLimited = IsRateLimited(claim);
   res.detail = Utf8ToWide(claim.body.substr(0, 200));
   LogLine(L"[WB] " + res.summary + L"（" + res.detail + L"）");
   return res;
@@ -2675,6 +2689,24 @@ static volatile LONG g_traeBusy = 0;
 static volatile LONG g_wbBusy = 0;
 static volatile LONG g_lgBusy = 0;
 
+// 被限流后的重试计划（GetTickCount64 基准，0 表示没有待重试）
+static ULONGLONG g_traeRetryAt = 0;
+static ULONGLONG g_wbRetryAt = 0;
+
+// 限流退避：随机 40~80 分钟
+static ULONGLONG RandomRetryDelay() {
+  static bool seeded = false;
+  if (!seeded) { srand((unsigned)GetTickCount()); seeded = true; }
+  return (ULONGLONG)(40 + rand() % 41) * 60000ULL;
+}
+
+// 「限流 40:00 后重试」（状态栏窄，只放得下这么长）
+static std::wstring RetryText(ULONGLONG ms) {
+  wchar_t buf[32];
+  swprintf(buf, 32, L"限流 %d:%02d 后重试", (int)(ms / 60000ULL), (int)((ms / 1000ULL) % 60ULL));
+  return buf;
+}
+
 // 结果落到对应的那一行
 static void ApplyTrae(const AttemptResult& r) {
   std::lock_guard<std::mutex> lock(g_mtx);
@@ -2684,6 +2716,15 @@ static void ApplyTrae(const AttemptResult& r) {
   else               g_creditText = L"今日积分：未获取";
   g_statusColor = r.ok ? RGB(30, 142, 62) : RGB(192, 57, 43);
   g_detailText = r.detail.empty() ? L"" : L"Trae：" + r.detail;
+
+  if (r.rateLimited) {
+    ULONGLONG delay = RandomRetryDelay();
+    g_traeRetryAt = GetTickCount64() + delay;
+    g_statusText = RetryText(delay);
+    LogLine(L"[Trae] 被限流，将在 " + std::to_wstring(delay / 60000ULL) + L" 分钟后重试");
+  } else {
+    g_traeRetryAt = 0;
+  }
 }
 
 static void ApplyWb(const AttemptResult& w) {
@@ -2693,6 +2734,15 @@ static void ApplyWb(const AttemptResult& w) {
   else if (w.ok)     g_wbCreditText = L"今日积分：已领取";
   else               g_wbCreditText = L"今日积分：未获取";
   g_wbColor = w.ok ? RGB(30, 142, 62) : RGB(192, 57, 43);
+
+  if (w.rateLimited) {
+    ULONGLONG delay = RandomRetryDelay();
+    g_wbRetryAt = GetTickCount64() + delay;
+    g_wbStatusText = RetryText(delay);
+    LogLine(L"[WB] 被限流，将在 " + std::to_wstring(delay / 60000ULL) + L" 分钟后重试");
+  } else {
+    g_wbRetryAt = 0;
+  }
 }
 
 static void ApplyBuddy(const AttemptResult& b) {
@@ -2869,6 +2919,41 @@ static void TickSchedule() {
 
   // 积分监控：每小时采样一次（上次采样失败时线程内部会把间隔缩短到 15 分钟）
   if (GetTickCount64() - g_lastSampleTick >= 3600000ULL) StartCreditSample();
+
+  // 被限流的模块：先显示倒计时，到点自己再打一次（还失败就再排一次）
+  ULONGLONG now = GetTickCount64();
+  bool traeDue = false, wbDue = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    if (g_traeRetryAt != 0) {
+      if (now >= g_traeRetryAt) {
+        traeDue = true;
+      } else if (InterlockedCompareExchange(&g_traeBusy, 1, 1) == 0) {
+        g_statusText = RetryText(g_traeRetryAt - now);
+        if (g_hStatus) SetWindowTextW(g_hStatus, g_statusText.c_str());
+      }
+    }
+    if (g_wbRetryAt != 0) {
+      if (now >= g_wbRetryAt) {
+        wbDue = true;
+      } else if (InterlockedCompareExchange(&g_wbBusy, 1, 1) == 0) {
+        g_wbStatusText = RetryText(g_wbRetryAt - now);
+        if (g_hWbStatus) SetWindowTextW(g_hWbStatus, g_wbStatusText.c_str());
+      }
+    }
+  }
+  if (traeDue && StartThread(TraeProc, &g_traeBusy)) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    g_traeRetryAt = 0;
+    g_statusText = L"正在重试签到…";
+    if (g_hStatus) SetWindowTextW(g_hStatus, g_statusText.c_str());
+  }
+  if (wbDue && StartThread(WbProc, &g_wbBusy)) {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    g_wbRetryAt = 0;
+    g_wbStatusText = L"正在重试签到…";
+    if (g_hWbStatus) SetWindowTextW(g_hWbStatus, g_wbStatusText.c_str());
+  }
 
   if (g_hNext) SetWindowTextW(g_hNext, NextScheduleText().c_str());
 }
@@ -3277,7 +3362,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       TrayInit(hwnd);
 
       LoadCsv();          // 历史积分记录加载进内存，供走势图使用
-      SetTimer(hwnd, 1, 5000, NULL);
+      SetTimer(hwnd, 1, 1000, NULL);
       TickSchedule();     // g_lastSampleTick 为 0，首个 tick 会触发一次积分采样
       return 0;
     }
