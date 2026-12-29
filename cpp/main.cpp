@@ -1957,9 +1957,14 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       return 1;
     case WM_PAINT: {
       PAINTSTRUCT ps;
-      HDC hdc = BeginPaint(hwnd, &ps);
+      HDC hdcPaint = BeginPaint(hwnd, &ps);
       RECT rc;
       GetClientRect(hwnd, &rc);
+      // 双缓冲：整幅先画到内存位图再一次性贴上去，鼠标悬浮重绘时不会闪
+      HDC hdc = CreateCompatibleDC(hdcPaint);
+      HBITMAP bmpBuf = CreateCompatibleBitmap(hdcPaint, rc.right > 0 ? rc.right : 1,
+                                                         rc.bottom > 0 ? rc.bottom : 1);
+      HBITMAP bmpOld = (HBITMAP)SelectObject(hdc, bmpBuf);
       FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
 
       std::vector<CreditSample> snap;
@@ -1996,6 +2001,10 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         DrawTextW(hdc, L"当前范围还没有数据：换个范围或等下一轮采样。", -1, &trc, DT_SINGLELINE);
         SelectObject(hdc, fontOld);
         DeleteObject(font);
+        BitBlt(hdcPaint, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, bmpOld);
+        DeleteObject(bmpBuf);
+        DeleteDC(hdc);
         EndPaint(hwnd, &ps);
         return 0;
       }
@@ -2036,22 +2045,31 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       MoveToEx(hdc, mL, mT, NULL); LineTo(hdc, mL, mT + plotH);
       MoveToEx(hdc, mL, mT + plotH, NULL); LineTo(hdc, mL + plotW, mT + plotH);
 
-      // X 轴时间标签（最多 8 个）
+      // X 轴时间标签（最多 8 个，互相挤压的自动省略，优先保留最新的）
       size_t n = snap.size();
       size_t labelCount = n < 8 ? n : 8;
+      struct LabItem { RECT r; wchar_t text[32]; };
+      std::vector<LabItem> labs;
       for (size_t k = 0; k < labelCount; ++k) {
         size_t idx = (labelCount == 1) ? n / 2 : (size_t)((double)k * (double)(n - 1) / (double)(labelCount - 1));
         const CreditSample& p = snap[idx];
-        wchar_t lab[32];
-        swprintf(lab, 32, L"%02d-%02d %02d时", p.t.wMonth, p.t.wDay, p.t.wHour);
+        LabItem it;
+        swprintf(it.text, 32, L"%02d-%02d %02d时", p.t.wMonth, p.t.wDay, p.t.wHour);
         int x = xPos(idx);
-        RECT lr = { x - S(60), mT + plotH + S(6), x + S(60), mT + plotH + S(26) };
+        it.r.left = x - S(60); it.r.right = x + S(60);
+        it.r.top = mT + plotH + S(6); it.r.bottom = mT + plotH + S(26);
         // 首尾标签居中会伸出窗口边缘，整体平移回可视区内
         LONG shift = 0;
-        if (lr.right > rc.right - S(2)) shift = lr.right - (rc.right - S(2));
-        if (lr.left - shift < S(2))     shift = lr.left - S(2);
-        if (shift) { lr.left -= shift; lr.right -= shift; }
-        DrawTextW(hdc, lab, -1, &lr, DT_SINGLELINE | DT_CENTER);
+        if (it.r.right > rc.right - S(2)) shift = it.r.right - (rc.right - S(2));
+        if (it.r.left - shift < S(2))     shift = it.r.left - S(2);
+        if (shift) { it.r.left -= shift; it.r.right -= shift; }
+        labs.push_back(it);
+      }
+      LONG lastLeft = 1000000;
+      for (size_t i = labs.size(); i-- > 0; ) {
+        if (labs[i].r.right > lastLeft - S(6)) continue;   // 和右边那个挤在一起就跳过
+        DrawTextW(hdc, labs[i].text, -1, &labs[i].r, DT_SINGLELINE | DT_CENTER);
+        lastLeft = labs[i].r.left;
       }
 
       // 三条曲线（每个采样点画一个圆点，鼠标可悬浮查看）
@@ -2138,17 +2156,26 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         DeleteObject(b);
       }
 
-      // 图例（三项：Trae 余额 / WB 累计 / WB 剩余）
+      // 图例（三项）：先把提示框用的大字体换回来，再按实际文字宽度排版
+      SelectObject(hdc, font);
       SetTextColor(hdc, RGB(60, 60, 60));
-      int lx = rc.right - S(322);
+      int itemW[3], totalW = 0;
+      for (int k = 0; k < 3; ++k) {
+        SIZE sz = { 0, 0 };
+        GetTextExtentPoint32W(hdc, seriesNames[k], (int)wcslen(seriesNames[k]), &sz);
+        itemW[k] = S(14) + S(6) + sz.cx + S(20);
+        totalW += itemW[k];
+      }
+      int lx = rc.right - S(16) - totalW;
+      if (lx < S(24)) lx = S(24);
       for (int k = 0; k < 3; ++k) {
         HBRUSH sw = CreateSolidBrush(seriesColors[k]);
         RECT bs = { lx, S(14), lx + S(14), S(26) };
         FillRect(hdc, &bs, sw);
         DeleteObject(sw);
-        RECT ts = { lx + S(20), S(12), lx + S(100), S(30) };
-        DrawTextW(hdc, seriesNames[k], -1, &ts, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        lx += S(108);
+        RECT ts = { lx + S(20), S(8), lx + itemW[k], S(32) };
+        DrawTextW(hdc, seriesNames[k], -1, &ts, DT_SINGLELINE | DT_VCENTER);
+        lx += itemW[k];
       }
 
       DeleteObject(gridPen);
@@ -2158,6 +2185,10 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       DeleteObject(wbRemPen);
       SelectObject(hdc, fontOld);
       DeleteObject(font);
+      BitBlt(hdcPaint, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+      SelectObject(hdc, bmpOld);
+      DeleteObject(bmpBuf);
+      DeleteDC(hdc);
       EndPaint(hwnd, &ps);
       return 0;
     }
