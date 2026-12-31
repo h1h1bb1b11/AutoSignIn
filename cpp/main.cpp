@@ -59,6 +59,7 @@ static HWND g_hBuddyStatus = NULL, g_hBuddyCredit = NULL;    // Buddy 旅行一�
 static HWND g_hLgStatus = NULL, g_hLgCredit = NULL;          // 洛谷打卡一行
 static HWND g_hDetail = NULL, g_hNext = NULL;
 static HWND g_hBtnTrae = NULL, g_hBtnWb = NULL, g_hBtnLg = NULL, g_hBtnBuddy = NULL, g_hBtnLog = NULL;
+static HWND g_hBtnQuery = NULL;
 static HWND g_hEdit1 = NULL, g_hEdit2 = NULL, g_hSave = NULL, g_hNote = NULL;
 static NOTIFYICONDATAW g_nid = {};
 static HFONT g_fontTitle = NULL, g_fontStatus = NULL, g_fontBody = NULL, g_fontLabel = NULL;
@@ -116,6 +117,7 @@ static std::vector<ExpireItem> g_wbPacks;     // WorkBuddy 有效期内前 5 条
 
 #define WM_APP_AUTHWARN (WM_APP + 4)
 #define ID_CHART 1007
+#define ID_QUERY 1008
 
 // ---- DPI：屏幕缩放（125%/150%）下按原生分辨率渲染 ----
 // 不声明 DPI 感知时 Windows 会把整窗位图拉伸，文字就会发糊。
@@ -1879,6 +1881,17 @@ static void StartCreditSample() {
   StartThread(SampleProc, &g_sampleBusy);
 }
 
+// 手动「查询余额」：立刻查一次，结果写进 credit_history.csv（数据库），并刷新顶部余额与走势图
+static void StartManualQuery() {
+  if (!StartThread(SampleProc, &g_sampleBusy)) return;   // 正在查，忽略这次点击
+  if (g_hBtnQuery) EnableWindow(g_hBtnQuery, FALSE);
+  {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    g_usageText = L"正在查询余额…";
+  }
+  if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
+}
+
 // ---------------------------------------------------------------- 积分走势图
 
 // ---- 图表几何：绘制与命中检测共用一套映射，避免坐标不一致 ----
@@ -3377,9 +3390,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
       g_hBtnChart = CreateWindowExW(0, L"BUTTON", L"积分走势图", WS_CHILD | WS_VISIBLE,
                                     S(24), S(500), S(112), S(36), hwnd, (HMENU)ID_CHART, NULL, NULL);
       SendMessageW(g_hBtnChart, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
-      g_hNote = MakeText(hwnd, L"", 148, 506, 380, 22, g_fontBody);
+      g_hBtnQuery = CreateWindowExW(0, L"BUTTON", L"查询余额", WS_CHILD | WS_VISIBLE,
+                                    S(144), S(500), S(112), S(36), hwnd, (HMENU)ID_QUERY, NULL, NULL);
+      SendMessageW(g_hBtnQuery, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
+      g_hNote = MakeText(hwnd, L"", 24, 548, 620, 22, g_fontBody);
       MakeText(hwnd, L"积分每小时自动采样一次并记录；关闭窗口会缩到托盘。",
-               148, 530, 380, 22, g_fontBody);
+               24, 572, 620, 22, g_fontBody);
 
       UpdateScheduleUI();
       TrayInit(hwnd);
@@ -3408,6 +3424,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case ID_LOG:       OpenLogFolder(); break;
         case ID_SAVE:      OnSaveSchedule(); break;
         case ID_CHART:     OpenChartWindow(); break;
+        case ID_QUERY:     StartManualQuery(); break;
         case ID_TRAY_SHOW: ShowMainWindow(); break;
         case ID_TRAY_RUN:  ShowMainWindow(); StartAttempt(); break;
         case ID_TRAY_EXIT: DestroyWindow(hwnd); break;
@@ -3450,6 +3467,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_APP_REFRESH:
       RefreshUI();
+      if (g_hBtnQuery) EnableWindow(g_hBtnQuery, TRUE);
+      {
+        // 有新的采样入库，走势图若开着就跟着刷新
+        HWND ch = FindWindowW(L"AutoSignInChartWnd", NULL);
+        if (ch) InvalidateRect(ch, NULL, FALSE);
+      }
       return 0;
 
     case WM_CLOSE:
