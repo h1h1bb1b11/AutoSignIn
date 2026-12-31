@@ -1177,7 +1177,7 @@ static AttemptResult RunWorkBuddyAttempt() {
   if (!WbFetchAuth(auth, err)) {
     res.summary = L"取不到 WorkBuddy 凭证";
     res.detail = err;
-    LogLine(L"[WB] 失败：" + res.summary + L"（" + err + L"）");
+    LogLine(L"[WorkBuddy] 失败：" + res.summary + L"（" + err + L"）");
     return res;
   }
 
@@ -1194,7 +1194,7 @@ static AttemptResult RunWorkBuddyAttempt() {
   if (!st.ok) {
     res.summary = L"网络请求失败";
     res.detail = st.error;
-    LogLine(L"[WB] 失败：" + res.summary + L"（" + st.error + L"）");
+    LogLine(L"[WorkBuddy] 失败：" + res.summary + L"（" + st.error + L"）");
     return res;
   }
 
@@ -1206,7 +1206,7 @@ static AttemptResult RunWorkBuddyAttempt() {
     res.summary = buf;
     res.rateLimited = IsRateLimited(st);
     res.detail = Utf8ToWide(st.body.substr(0, 200));
-    LogLine(L"[WB] 失败：" + res.summary + L"（" + res.detail + L"）");
+    LogLine(L"[WorkBuddy] 失败：" + res.summary + L"（" + res.detail + L"）");
     return res;
   }
 
@@ -1219,7 +1219,7 @@ static AttemptResult RunWorkBuddyAttempt() {
   if (!active) {
     res.summary = L"当前没有可参与的签到活动";
     res.detail = Utf8ToWide(st.body.substr(0, 200));
-    LogLine(L"[WB] 失败：" + res.summary);
+    LogLine(L"[WorkBuddy] 失败：" + res.summary);
     return res;
   }
 
@@ -1229,12 +1229,12 @@ static AttemptResult RunWorkBuddyAttempt() {
     res.summary = credit > 0
       ? L"今天已经签到过了（今日 +" + std::to_wstring(credit) + L" 积分）"
       : L"今天已经签到过了";
-    LogLine(L"[WB] " + res.summary);
+    LogLine(L"[WorkBuddy] " + res.summary);
     return res;
   }
 
   HttpResult claim = WbPost(auth, kWbClaimPath);
-  LogLine(L"[WB] claim 原始响应：" + Utf8ToWide(claim.body.substr(0, 500)));
+  LogLine(L"[WorkBuddy] claim 原始响应：" + Utf8ToWide(claim.body.substr(0, 500)));
 
   code = -1;
   bool claimOk = claim.ok && claim.status == 200 && JsonLong(claim.body, "code", code) && code == 0;
@@ -1248,7 +1248,7 @@ static AttemptResult RunWorkBuddyAttempt() {
     res.summary = todayCredit > 0
       ? L"签到成功，本次获得 " + std::to_wstring(todayCredit) + L" 积分"
       : L"签到成功（请到 WorkBuddy 查看积分）";
-    LogLine(L"[WB] " + res.summary);
+    LogLine(L"[WorkBuddy] " + res.summary);
     return res;
   }
 
@@ -1262,7 +1262,7 @@ static AttemptResult RunWorkBuddyAttempt() {
     res.ok = true;
     res.credits = todayCredit;
     res.summary = L"今天已经签到过了（重复领取被忽略）";
-    LogLine(L"[WB] " + res.summary);
+    LogLine(L"[WorkBuddy] " + res.summary);
     return res;
   }
 
@@ -1272,7 +1272,7 @@ static AttemptResult RunWorkBuddyAttempt() {
   res.summary = L"签到失败" + (msg.empty() ? L"" : L"：" + Utf8ToWide(msg));
   res.rateLimited = IsRateLimited(claim);
   res.detail = Utf8ToWide(claim.body.substr(0, 200));
-  LogLine(L"[WB] " + res.summary + L"（" + res.detail + L"）");
+  LogLine(L"[WorkBuddy] " + res.summary + L"（" + res.detail + L"）");
   return res;
 }
 
@@ -1791,7 +1791,7 @@ static bool DoCreditSample() {
   if (!anyOk) {
     expireText = L"积分监控：查询失败（" + (traeErr.empty() ? wbErr : traeErr) + L"）";
     usageText = L"";
-    LogLine(L"[监控] 采样失败 Trae(" + traeErr + L") WB(" + wbErr + L")");
+    LogLine(L"[监控] 采样失败 Trae(" + traeErr + L") WorkBuddy(" + wbErr + L")");
   } else {
     long long nowMs = SysTimeToUnixMs(now);
     long long best = 0;
@@ -1824,7 +1824,7 @@ static bool DoCreditSample() {
       summary += L" ｜ WorkBuddy 剩余 " + FmtAmount(s.wbRemain);
       if (s.wbBenefitRemain > 0) summary += L"（奖励 " + FmtAmount(s.wbBenefitRemain) + L"）";
     } else if (wbOk) {
-      summary += L" ｜ WorkBuddy 累计积分 " + std::to_wstring(s.wbCredits);
+      summary += L" ｜ WorkBuddy 积分 " + std::to_wstring(s.wbCredits);
     } else {
       summary += L" ｜ WorkBuddy 未知";
     }
@@ -1894,7 +1894,6 @@ static void ChartLayout(const RECT& rc, const std::vector<CreditSample>& snap, C
   for (auto& p : snap) {
     if (p.traeQuota > maxV) maxV = p.traeQuota;
     if (p.traeBalance > maxV) maxV = p.traeBalance;
-    if ((double)p.wbCredits > maxV) maxV = (double)p.wbCredits;
     if (p.wbRemain > 0) { hasWbRemain = true; if (p.wbRemain > maxV) maxV = p.wbRemain; }
   }
   if (maxV <= 0) maxV = 1;
@@ -1909,7 +1908,7 @@ static int ChartY(const ChartGeom& g, double v) {
   return g.mT + g.plotH - (int)(v / g.maxV * (double)g.plotH);
 }
 
-// 悬浮命中的样本（仅图表窗口使用）：0=WB 累计 1=Trae 余额 2=WB 剩余
+// 悬浮命中的样本（仅图表窗口使用）：0=Trae 余额 1=WorkBuddy 剩余
 static int  g_hoverIdx    = -1;
 static int  g_hoverSeries = 0;
 
@@ -2020,11 +2019,10 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       HPEN gridPen = CreatePen(PS_SOLID, S(1), RGB(225, 225, 225));
       HPEN axisPen = CreatePen(PS_SOLID, S(1), RGB(150, 150, 150));
       HPEN traePen = CreatePen(PS_SOLID, S(2), RGB(32, 102, 220));
-      HPEN wbPen   = CreatePen(PS_SOLID, S(2), RGB(30, 142, 62));
       HPEN wbRemPen= CreatePen(PS_SOLID, S(2), RGB(230, 126, 0));
-      HPEN seriesPens[3] = { wbPen, traePen, wbRemPen };
-      const COLORREF seriesColors[3] = { RGB(30, 142, 62), RGB(32, 102, 220), RGB(230, 126, 0) };
-      const wchar_t* seriesNames[3] = { L"WB 累计积分", L"Trae 余额", L"WB 剩余" };
+      HPEN seriesPens[2] = { traePen, wbRemPen };
+      const COLORREF seriesColors[2] = { RGB(32, 102, 220), RGB(230, 126, 0) };
+      const wchar_t* seriesNames[2] = { L"Trae 余额", L"WorkBuddy 剩余" };
 
       // 横向网格 + Y 轴刻度
       SelectObject(hdc, gridPen);
@@ -2072,22 +2070,20 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         lastLeft = labs[i].r.left;
       }
 
-      // 三条曲线（每个采样点画一个圆点，鼠标可悬浮查看）
-      // sIdx：0=WB 累计（绿） 1=Trae 余额（蓝） 2=WB 剩余（橙，仅有数据时画）
+      // 两条曲线（每个采样点画一个圆点，鼠标可悬浮查看）
+      // sIdx：0=Trae 余额（蓝） 1=WorkBuddy 剩余（橙，仅有数据时画）
       auto drawSeries = [&](int sIdx) {
         COLORREF col = seriesColors[sIdx];
         SelectObject(hdc, seriesPens[sIdx]);
         std::vector<POINT> pts;
         pts.reserve(n);
         int start = 0;
-        if (sIdx == 2) {
-          // WB 剩余是后来才记录的字段，旧样本没有该数据，从第一条有效样本开始画
+        if (sIdx == 1) {
+          // WorkBuddy 剩余是后来才记录的字段，旧样本没有该数据，从第一条有效样本开始画
           while (start < (int)n && snap[start].wbRemain <= 0) ++start;
         }
         for (int i = start; i < (int)n; ++i) {
-          double v = sIdx == 0 ? (double)snap[i].wbCredits
-                   : sIdx == 1 ? snap[i].traeBalance
-                               : snap[i].wbRemain;
+          double v = sIdx == 0 ? snap[i].traeBalance : snap[i].wbRemain;
           pts.push_back({ xPos(i), yPos(v) });
         }
         if (pts.empty()) return;
@@ -2114,16 +2110,13 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
       };
       drawSeries(0);
-      drawSeries(1);
-      if (geo.hasWbRemain) drawSeries(2);
+      if (geo.hasWbRemain) drawSeries(1);
 
       // 悬浮提示框：跟随命中的数据点
       if (g_hoverIdx >= 0 && (size_t)g_hoverIdx < n) {
         const CreditSample& p = snap[g_hoverIdx];
         int sIdx = g_hoverSeries;
-        double v = sIdx == 0 ? (double)p.wbCredits
-                 : sIdx == 1 ? p.traeBalance
-                             : p.wbRemain;
+        double v = sIdx == 0 ? p.traeBalance : p.wbRemain;
         int px = xPos(g_hoverIdx), py = yPos(v);
         wchar_t l1[64], l2[64];
         swprintf(l1, 64, L"%ls  %02d-%02d %02d:%02d",
@@ -2156,11 +2149,11 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         DeleteObject(b);
       }
 
-      // 图例（三项）：先把提示框用的大字体换回来，再按实际文字宽度排版
+      // 图例（两项）：先把提示框用的大字体换回来，再按实际文字宽度排版
       SelectObject(hdc, font);
       SetTextColor(hdc, RGB(60, 60, 60));
-      int itemW[3], totalW = 0;
-      for (int k = 0; k < 3; ++k) {
+      int itemW[2], totalW = 0;
+      for (int k = 0; k < 2; ++k) {
         SIZE sz = { 0, 0 };
         GetTextExtentPoint32W(hdc, seriesNames[k], (int)wcslen(seriesNames[k]), &sz);
         itemW[k] = S(14) + S(6) + sz.cx + S(20);
@@ -2168,7 +2161,7 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       }
       int lx = rc.right - S(16) - totalW;
       if (lx < S(24)) lx = S(24);
-      for (int k = 0; k < 3; ++k) {
+      for (int k = 0; k < 2; ++k) {
         HBRUSH sw = CreateSolidBrush(seriesColors[k]);
         RECT bs = { lx, S(14), lx + S(14), S(26) };
         FillRect(hdc, &bs, sw);
@@ -2181,7 +2174,6 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       DeleteObject(gridPen);
       DeleteObject(axisPen);
       DeleteObject(traePen);
-      DeleteObject(wbPen);
       DeleteObject(wbRemPen);
       SelectObject(hdc, fontOld);
       DeleteObject(font);
@@ -2226,12 +2218,12 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       if (!snap.empty() && geo.plotW > 10 && geo.plotH > 10) {
         int bestD = S(12) * S(12);   // 命中半径 12px（平方距离比较）
         size_t n = snap.size();
-        int nSeries = geo.hasWbRemain ? 3 : 2;
+        int nSeries = geo.hasWbRemain ? 2 : 1;
         for (size_t i = 0; i < n; ++i) {
           int x = ChartX(geo, i, n);
-          double vv[3] = { (double)snap[i].wbCredits, snap[i].traeBalance, snap[i].wbRemain };
+          double vv[2] = { snap[i].traeBalance, snap[i].wbRemain };
           for (int t = 0; t < nSeries; ++t) {
-            if (t == 2 && vv[2] <= 0) continue;   // 旧样本没有 WB 剩余数据，不参与命中
+            if (t == 1 && vv[1] <= 0) continue;   // 旧样本没有 WorkBuddy 剩余数据，不参与命中
             int y = ChartY(geo, vv[t]);
             int dx = mx - x, dy = my - y;
             int d = dx * dx + dy * dy;
@@ -2770,7 +2762,7 @@ static void ApplyWb(const AttemptResult& w) {
     ULONGLONG delay = RandomRetryDelay();
     g_wbRetryAt = GetTickCount64() + delay;
     g_wbStatusText = RetryText(delay);
-    LogLine(L"[WB] 被限流，将在 " + std::to_wstring(delay / 60000ULL) + L" 分钟后重试");
+    LogLine(L"[WorkBuddy] 被限流，将在 " + std::to_wstring(delay / 60000ULL) + L" 分钟后重试");
   } else {
     g_wbRetryAt = 0;
   }
