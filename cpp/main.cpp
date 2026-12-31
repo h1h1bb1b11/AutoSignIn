@@ -1895,7 +1895,8 @@ static void StartManualQuery() {
 // ---------------------------------------------------------------- 积分走势图
 
 // ---- 图表几何：绘制与命中检测共用一套映射，避免坐标不一致 ----
-struct ChartGeom { int mL = 0, mT = 0, plotW = 0, plotH = 0; double maxV = 1; bool hasWbRemain = false; };
+struct ChartGeom { int mL = 0, mT = 0, plotW = 0, plotH = 0; double maxV = 1; bool hasWbRemain = false;
+                   long long tMin = 0, tMax = 0; };
 static void ChartLayout(const RECT& rc, const std::vector<CreditSample>& snap, ChartGeom& g) {
   g.mL = S(64);
   int mR = S(20), mB = S(40);
@@ -1904,18 +1905,26 @@ static void ChartLayout(const RECT& rc, const std::vector<CreditSample>& snap, C
   g.plotH = rc.bottom - g.mT - mB;
   double maxV = 0;
   bool hasWbRemain = false;
+  g.tMin = 0; g.tMax = 0;
   for (auto& p : snap) {
     if (p.traeQuota > maxV) maxV = p.traeQuota;
     if (p.traeBalance > maxV) maxV = p.traeBalance;
     if (p.wbRemain > 0) { hasWbRemain = true; if (p.wbRemain > maxV) maxV = p.wbRemain; }
+    long long ms = SysTimeToUnixMs(p.t);
+    if (g.tMin == 0 || ms < g.tMin) g.tMin = ms;
+    if (ms > g.tMax) g.tMax = ms;
   }
   if (maxV <= 0) maxV = 1;
   g.maxV = maxV * 1.08;
   g.hasWbRemain = hasWbRemain;
 }
-static int ChartX(const ChartGeom& g, size_t i, size_t n) {
-  if (n <= 1) return g.mL + g.plotW / 2;
-  return g.mL + (int)((double)i * (double)g.plotW / (double)(n - 1));
+// X 轴按真实时间定位：中间停采几小时，就空出对应宽度，而不是把点均匀摊开
+static int ChartX(const ChartGeom& g, long long ms) {
+  if (g.tMax <= g.tMin) return g.mL + g.plotW / 2;
+  double f = (double)(ms - g.tMin) / (double)(g.tMax - g.tMin);
+  if (f < 0) f = 0;
+  if (f > 1) f = 1;
+  return g.mL + (int)(f * (double)g.plotW);
 }
 static int ChartY(const ChartGeom& g, double v) {
   return g.mT + g.plotH - (int)(v / g.maxV * (double)g.plotH);
@@ -2026,7 +2035,7 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       int plotW = geo.plotW, plotH = geo.plotH;
       double maxV = geo.maxV;
 
-      auto xPos = [&](size_t i) -> int { return ChartX(geo, i, snap.size()); };
+      auto xPos = [&](size_t i) -> int { return ChartX(geo, SysTimeToUnixMs(snap[i].t)); };
       auto yPos = [&](double v) -> int { return ChartY(geo, v); };
 
       HPEN gridPen = CreatePen(PS_SOLID, S(1), RGB(225, 225, 225));
@@ -2056,13 +2065,21 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       MoveToEx(hdc, mL, mT, NULL); LineTo(hdc, mL, mT + plotH);
       MoveToEx(hdc, mL, mT + plotH, NULL); LineTo(hdc, mL + plotW, mT + plotH);
 
-      // X 轴时间标签（最多 8 个，互相挤压的自动省略，优先保留最新的）
+      // X 轴时间标签（最多 8 个，按时间均分取最近的样本，互相挤压的自动省略）
       size_t n = snap.size();
       size_t labelCount = n < 8 ? n : 8;
       struct LabItem { RECT r; wchar_t text[32]; };
       std::vector<LabItem> labs;
       for (size_t k = 0; k < labelCount; ++k) {
-        size_t idx = (labelCount == 1) ? n / 2 : (size_t)((double)k * (double)(n - 1) / (double)(labelCount - 1));
+        double f = (labelCount == 1) ? 0.5 : (double)k / (double)(labelCount - 1);
+        long long target = geo.tMin + (long long)(f * (double)(geo.tMax - geo.tMin));
+        size_t idx = 0;
+        long long bestD = -1;
+        for (size_t i = 0; i < n; ++i) {
+          long long d = SysTimeToUnixMs(snap[i].t) - target;
+          if (d < 0) d = -d;
+          if (bestD < 0 || d < bestD) { bestD = d; idx = i; }
+        }
         const CreditSample& p = snap[idx];
         LabItem it;
         swprintf(it.text, 32, L"%02d-%02d %02d时", p.t.wMonth, p.t.wDay, p.t.wHour);
@@ -2233,7 +2250,7 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         size_t n = snap.size();
         int nSeries = geo.hasWbRemain ? 2 : 1;
         for (size_t i = 0; i < n; ++i) {
-          int x = ChartX(geo, i, n);
+          int x = ChartX(geo, SysTimeToUnixMs(snap[i].t));
           double vv[2] = { snap[i].traeBalance, snap[i].wbRemain };
           for (int t = 0; t < nSeries; ++t) {
             if (t == 1 && vv[1] <= 0) continue;   // 旧样本没有 WorkBuddy 剩余数据，不参与命中
