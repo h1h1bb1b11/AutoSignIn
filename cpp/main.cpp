@@ -1,4 +1,4 @@
-// AutoSignIn —— Trae / WorkBuddy 每日自动签到（Win32 GUI，仅用系统 API，无第三方依赖）
+﻿// AutoSignIn —— Trae / WorkBuddy 每日自动签到（Win32 GUI，仅用系统 API，无第三方依赖）
 //
 // 构建：build.bat（需要 g++ / MinGW-w64）
 // 运行：双击 AutoSignIn.exe 打开小窗口；每天 20:00、22:00 各自动尝试一次（时间可在界面改）
@@ -83,13 +83,13 @@ static bool g_buddyTraveling = false;    // 伙伴正在旅行
 static bool g_buddyLimit = false;        // 今日已派过
 static int g_buddyDayKey = 0;            // 上面两个状态属于哪一天，跨天自动作废
 
-// ---- 积分监控：每小时采样 Trae / WorkBuddy 余额并记录到 credit_history.csv ----
+// ---- 积分监控：每 15 分钟采样 Trae / WorkBuddy 余额并记录到 credit_history.csv ----
 static HWND g_hExpire = NULL, g_hUsage = NULL, g_hBtnChart = NULL;
 static std::wstring g_expireText = L"积分监控：等待首次采样…";
 static std::wstring g_usageText = L"";
 static COLORREF g_expireColor = RGB(110, 110, 110);
 static volatile LONG g_sampleBusy = 0;
-static ULONGLONG g_lastSampleTick = 0;   // 0 = 启动后立即采一次
+static ULONGLONG g_nextSampleTick = 0;   // 0 = 启动后立即采一次
 static bool g_warnedTrae = false;        // 本轮登录失效已提醒过，成功采样后复位
 static bool g_warnedWb = false;
 
@@ -1466,7 +1466,7 @@ static AttemptResult RunBuddyTravelAttempt() {
 
 // ---------------------------------------------------------------- 积分监控
 //
-// 每小时采样一次：
+// 每 15 分钟采样一次：
 //   Trae      -> POST /trae/api/v2/pay/ide_user_ent_usage（余额 / 套餐额度 / 最早到期）
 //   WorkBuddy -> POST /v2/billing/meter/checkin-activity-status（累计签到积分 / 活动截止）
 //               + /billing/meter/get-user-resource-summary（真实剩余，网页版同款）
@@ -1869,10 +1869,19 @@ static bool DoCreditSample() {
   return anyOk;
 }
 
+// 采样间隔 15 分钟，再叠 0~7 分钟随机抖动，避免每次都在整刻上打扰接口
+static ULONGLONG SampleJitter() {
+  static bool seeded = false;
+  if (!seeded) { srand((unsigned)GetTickCount()); seeded = true; }
+  return (ULONGLONG)(rand() % 8) * 60000ULL;
+}
+
 static DWORD WINAPI SampleProc(LPVOID) {
   bool ok = DoCreditSample();
-  // 失败时 15 分钟后重试，成功则 1 小时后再来
-  g_lastSampleTick = GetTickCount64() - (ok ? 0 : 2700000ULL);
+  // 成功：15 分钟 + 随机抖动；失败：5 分钟后再试
+  ULONGLONG delayMs = (ok ? 900000ULL : 300000ULL) + SampleJitter();
+  g_nextSampleTick = GetTickCount64() + delayMs;
+  LogLine(L"[监控] 下次采样：" + std::to_wstring(delayMs / 60000ULL) + L" 分钟后");
   InterlockedExchange(&g_sampleBusy, 0);
   return 0;
 }
@@ -2320,7 +2329,7 @@ static void OpenChartWindow() {
     InvalidateRect(existing, NULL, TRUE);
     return;
   }
-  HWND h = CreateWindowExW(0, L"AutoSignInChartWnd", L"积分走势（每小时采样）",
+  HWND h = CreateWindowExW(0, L"AutoSignInChartWnd", L"积分走势（15 分钟采样）",
                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, S(800), S(480),
                            NULL, NULL, GetModuleHandleW(NULL), NULL);
   ShowWindow(h, SW_SHOW);
@@ -2403,7 +2412,7 @@ static LRESULT CALLBACK ExpDetailWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
       y += S(12);
       SetTextColor(hdc, RGB(130, 130, 130));
       wchar_t foot[160];
-      swprintf(foot, 160, L"WorkBuddy 总剩余 %ls 积分（其中平台奖励 %ls）｜数据随每小时采样更新。",
+      swprintf(foot, 160, L"WorkBuddy 总剩余 %ls 积分（其中平台奖励 %ls）｜数据随每 15 分钟采样更新。",
                FmtAmount(wbRemain).c_str(), FmtAmount(wbBenefit).c_str());
       RECT r2 = { S(20), y, rc.right - S(20), y + S(40) };
       DrawTextW(hdc, foot, -1, &r2, DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2976,8 +2985,8 @@ static void TickSchedule() {
     StartBuddy();
   }
 
-  // 积分监控：每小时采样一次（上次采样失败时线程内部会把间隔缩短到 15 分钟）
-  if (GetTickCount64() - g_lastSampleTick >= 3600000ULL) StartCreditSample();
+  // 积分监控：每 15 分钟采样一次（额外 0~7 分钟随机抖动）
+  if (GetTickCount64() >= g_nextSampleTick) StartCreditSample();
 
   // 被限流的模块：先显示倒计时，到点自己再打一次（还失败就再排一次）
   ULONGLONG now = GetTickCount64();
@@ -3417,7 +3426,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     S(144), S(500), S(112), S(36), hwnd, (HMENU)ID_QUERY, NULL, NULL);
       SendMessageW(g_hBtnQuery, WM_SETFONT, (WPARAM)g_fontBody, TRUE);
       g_hNote = MakeText(hwnd, L"", 24, 548, 620, 22, g_fontBody);
-      MakeText(hwnd, L"积分每小时自动采样一次并记录；关闭窗口会缩到托盘。",
+      MakeText(hwnd, L"积分每 15 分钟自动采样一次（随机延迟 0~7 分钟）；关闭窗口会缩到托盘。",
                24, 572, 620, 22, g_fontBody);
 
       UpdateScheduleUI();
@@ -3425,7 +3434,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
       LoadCsv();          // 历史积分记录加载进内存，供走势图使用
       SetTimer(hwnd, 1, 1000, NULL);
-      TickSchedule();     // g_lastSampleTick 为 0，首个 tick 会触发一次积分采样
+      TickSchedule();     // g_nextSampleTick 为 0，首个 tick 会触发一次积分采样
       return 0;
     }
 
