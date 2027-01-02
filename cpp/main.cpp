@@ -1935,8 +1935,9 @@ static int  g_hoverIdx    = -1;
 static int  g_hoverSeries = 0;
 
 // 时间范围筛选（仅图表窗口使用）
-static int g_chartRange = 0;   // 0=24小时 1=3天 2=7天 3=全部
-static const wchar_t* kRangeNames[] = { L"24小时", L"3天", L"7天", L"全部" };
+static int g_chartRange = 2;   // 0=3小时 1=12小时 2=24小时 3=3天 4=7天 5=1个月 6=全部
+static const wchar_t* kRangeNames[] = { L"3小时", L"12小时", L"24小时", L"3天", L"7天", L"1个月", L"全部" };
+static const int kRangeCount = 7;
 
 static ULONGLONG FtU(const FILETIME& f) {
   ULARGE_INTEGER u;
@@ -1944,12 +1945,13 @@ static ULONGLONG FtU(const FILETIME& f) {
   u.HighPart = f.dwHighDateTime;
   return u.QuadPart;
 }
-// 按当前选中的范围过滤样本（0=24小时 1=3天 2=7天 3=全部）
+// 按当前选中的范围过滤样本
 static std::vector<CreditSample> ChartView(const std::vector<CreditSample>& snap) {
   std::vector<CreditSample> v;
-  if (g_chartRange < 0 || g_chartRange > 2) { v = snap; return v; }   // 全部
+  if (g_chartRange < 0 || g_chartRange >= kRangeCount - 1) { v = snap; return v; }   // 全部
   static const ULONGLONG kSpans[] = {
-    24ULL * 3600, 3ULL * 24 * 3600, 7ULL * 24 * 3600   // 秒
+    3ULL * 3600, 12ULL * 3600, 24ULL * 3600,          // 秒
+    3ULL * 24 * 3600, 7ULL * 24 * 3600, 30ULL * 24 * 3600
   };
   ULONGLONG span = kSpans[g_chartRange] * 10000000ULL;   // 100ns 单位
   SYSTEMTIME now;
@@ -1967,7 +1969,7 @@ static std::vector<CreditSample> ChartView(const std::vector<CreditSample>& snap
 }
 // 范围按钮矩形
 static RECT ChartRangeRect(int k) {
-  int bw = S(74), bh = S(28), gap = S(8);
+  int bw = S(58), bh = S(28), gap = S(5);
   RECT r = { S(24) + k * (bw + gap), S(10), S(24) + k * (bw + gap) + bw, S(10) + bh };
   return r;
 }
@@ -2002,7 +2004,7 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       SetBkMode(hdc, TRANSPARENT);
 
       // 时间范围选择按钮（放在最上面，数据为空时也能切换）
-      for (int k = 0; k < 4; ++k) {
+      for (int k = 0; k < kRangeCount; ++k) {
         RECT r = ChartRangeRect(k);
         bool sel = (k == g_chartRange);
         HBRUSH bg = CreateSolidBrush(sel ? RGB(32, 102, 220) : RGB(242, 242, 242));
@@ -2068,6 +2070,8 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
       // X 轴时间标签（最多 8 个，按时间均分取最近的样本，互相挤压的自动省略）
       size_t n = snap.size();
       size_t labelCount = n < 8 ? n : 8;
+      // 跨度不到一天时刻度只显示时分，避免每格都是同一个日期
+      bool hourOnly = (geo.tMax - geo.tMin) <= 24LL * 3600 * 1000;
       struct LabItem { RECT r; wchar_t text[32]; };
       std::vector<LabItem> labs;
       for (size_t k = 0; k < labelCount; ++k) {
@@ -2082,7 +2086,9 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
         const CreditSample& p = snap[idx];
         LabItem it;
-        swprintf(it.text, 32, L"%02d-%02d %02d时", p.t.wMonth, p.t.wDay, p.t.wHour);
+        it.text[0] = 0;
+        if (hourOnly) swprintf(it.text, 32, L"%02d:%02d", p.t.wHour, p.t.wMinute);
+        else          swprintf(it.text, 32, L"%02d-%02d %02d时", p.t.wMonth, p.t.wDay, p.t.wHour);
         int x = xPos(idx);
         it.r.left = x - S(60); it.r.right = x + S(60);
         it.r.top = mT + plotH + S(6); it.r.bottom = mT + plotH + S(26);
@@ -2217,7 +2223,7 @@ static LRESULT CALLBACK ChartWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     case WM_LBUTTONDOWN: {
       // 点了顶部的时间范围按钮就切换范围重绘
       POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
-      for (int k = 0; k < 4; ++k) {
+      for (int k = 0; k < kRangeCount; ++k) {
         RECT r = ChartRangeRect(k);
         if (PtInRect(&r, pt)) {
           if (g_chartRange != k) {
