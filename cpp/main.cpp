@@ -1544,21 +1544,40 @@ static void AppendCsv(const CreditSample& s) {
   FILE* f = _wfopen(CreditCsvPath().c_str(), L"ab");
   if (!f) return;
   if (needHeader) {
-    std::string head = "time,trae_balance,trae_quota,trae_expiring,trae_expire_ms,wb_credits,wb_end_ms,wb_remain,wb_benefit_remain\r\n";
+    std::string head = "time,trae_balance,trae_quota,trae_expiring,trae_expire_ms,workbuddy_end_ms,workbuddy_remain,workbuddy_benefit_remain\r\n";
     fwrite(head.data(), 1, head.size(), f);
   }
   char line[256];
-  snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d,%.2f,%.2f,%.2f,%lld,%ld,%lld,%.2f,%.2f\r\n",
+  snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d,%.2f,%.2f,%.2f,%lld,%lld,%.2f,%.2f\r\n",
            s.t.wYear, s.t.wMonth, s.t.wDay, s.t.wHour, s.t.wMinute,
-           s.traeBalance, s.traeQuota, s.traeExpiring, s.traeExpireMs, s.wbCredits, s.wbEndMs,
+           s.traeBalance, s.traeQuota, s.traeExpiring, s.traeExpireMs, s.wbEndMs,
            s.wbRemain, s.wbBenefitRemain);
   fwrite(line, 1, strlen(line), f);
+  fclose(f);
+}
+
+// 整表重写（旧格式表头带 wb_* / 累计积分列时一次性迁移过来）
+static void WriteAllCsv(const std::vector<CreditSample>& v) {
+  FILE* f = _wfopen(CreditCsvPath().c_str(), L"wb");
+  if (!f) return;
+  const char* head = "time,trae_balance,trae_quota,trae_expiring,trae_expire_ms,workbuddy_end_ms,workbuddy_remain,workbuddy_benefit_remain\r\n";
+  fwrite(head, 1, strlen(head), f);
+  for (const auto& s : v) {
+    char line[256];
+    snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d,%.2f,%.2f,%.2f,%lld,%lld,%.2f,%.2f\r\n",
+             s.t.wYear, s.t.wMonth, s.t.wDay, s.t.wHour, s.t.wMinute,
+             s.traeBalance, s.traeQuota, s.traeExpiring, s.traeExpireMs, s.wbEndMs,
+             s.wbRemain, s.wbBenefitRemain);
+    fwrite(line, 1, strlen(line), f);
+  }
   fclose(f);
 }
 
 static void LoadCsv() {
   std::string data = ReadFileBytes(CreditCsvPath());
   if (data.empty()) return;
+  const char* kNewHead = "time,trae_balance,trae_quota,trae_expiring,trae_expire_ms,workbuddy_end_ms,workbuddy_remain,workbuddy_benefit_remain";
+  bool needMigrate = data.compare(0, strlen(kNewHead), kNewHead) != 0;
   size_t pos = 0;
   std::vector<CreditSample> loaded;
   while (pos < data.size()) {
@@ -1568,14 +1587,32 @@ static void LoadCsv() {
     pos = e + 1;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line[0] == 't' /* header: time,... */) continue;
+    // 按逗号个数判断这是哪一版的行：8 个逗号=旧 9 列（含累计积分），7 个=新 8 列，≤6 个=更早的 7 列
+    int commas = 0;
+    for (char c : line) if (c == ',') ++commas;
     CreditSample s;
-    int n = sscanf(line.c_str(), "%d-%d-%d %d:%d,%lf,%lf,%lf,%lld,%ld,%lld,%lf,%lf",
-                   &s.t.wYear, &s.t.wMonth, &s.t.wDay, &s.t.wHour, &s.t.wMinute,
-                   &s.traeBalance, &s.traeQuota, &s.traeExpiring,
-                   &s.traeExpireMs, &s.wbCredits, &s.wbEndMs,
-                   &s.wbRemain, &s.wbBenefitRemain);
-    if (n >= 11) loaded.push_back(s);   // 旧记录只有 11 列，wbRemain 保持 0（图表按无数据处理）
+    if (commas >= 8) {
+      int n = sscanf(line.c_str(), "%d-%d-%d %d:%d,%lf,%lf,%lf,%lld,%ld,%lld,%lf,%lf",
+                     &s.t.wYear, &s.t.wMonth, &s.t.wDay, &s.t.wHour, &s.t.wMinute,
+                     &s.traeBalance, &s.traeQuota, &s.traeExpiring,
+                     &s.traeExpireMs, &s.wbCredits, &s.wbEndMs,
+                     &s.wbRemain, &s.wbBenefitRemain);
+      if (n >= 11) loaded.push_back(s);
+    } else if (commas == 7) {
+      int n = sscanf(line.c_str(), "%d-%d-%d %d:%d,%lf,%lf,%lf,%lld,%lld,%lf,%lf",
+                     &s.t.wYear, &s.t.wMonth, &s.t.wDay, &s.t.wHour, &s.t.wMinute,
+                     &s.traeBalance, &s.traeQuota, &s.traeExpiring,
+                     &s.traeExpireMs, &s.wbEndMs, &s.wbRemain, &s.wbBenefitRemain);
+      if (n >= 10) loaded.push_back(s);
+    } else {
+      int n = sscanf(line.c_str(), "%d-%d-%d %d:%d,%lf,%lf,%lf,%lld,%ld,%lld",
+                     &s.t.wYear, &s.t.wMonth, &s.t.wDay, &s.t.wHour, &s.t.wMinute,
+                     &s.traeBalance, &s.traeQuota, &s.traeExpiring,
+                     &s.traeExpireMs, &s.wbCredits, &s.wbEndMs);
+      if (n >= 9) loaded.push_back(s);   // 旧记录没有 WorkBuddy 剩余，图表按无数据处理
+    }
   }
+  if (needMigrate && !loaded.empty()) WriteAllCsv(loaded);   // 顺手把表头/列改成新格式
   std::lock_guard<std::mutex> lock(g_mtx);
   if (loaded.size() > g_samples.size()) g_samples = loaded;
 }
@@ -1677,7 +1714,7 @@ static bool QueryWbCredits(CreditSample& s, bool& authFail, std::wstring& err) {
     err = aerr;
     return false;
   }
-  // 1) 原有签到活动状态（累计积分 / 活动截止，走势图继续用）
+  // 1) 原有签到活动状态（活动截止时间，仅用于兜底文案）
   HttpResult st = WbPost(auth, kWbStatusPath);
   if (st.ok && st.status == 401) {
     if (WbFetchAuth(auth, aerr)) st = WbPost(auth, kWbStatusPath);
@@ -1870,10 +1907,12 @@ static bool DoCreditSample() {
 }
 
 // 采样间隔 15 分钟，再叠 0~7 分钟随机抖动，避免每次都在整刻上打扰接口
+// 0~7 分钟随机延迟，毫秒精度（不是整分钟跳）
 static ULONGLONG SampleJitter() {
   static bool seeded = false;
   if (!seeded) { srand((unsigned)GetTickCount()); seeded = true; }
-  return (ULONGLONG)(rand() % 8) * 60000ULL;
+  ULONGLONG r = ((ULONGLONG)(rand() & 0x7FFF) << 15) | (ULONGLONG)(rand() & 0x7FFF);
+  return r % (7ULL * 60000ULL + 1);
 }
 
 static DWORD WINAPI SampleProc(LPVOID) {
@@ -1881,7 +1920,9 @@ static DWORD WINAPI SampleProc(LPVOID) {
   // 成功：15 分钟 + 随机抖动；失败：5 分钟后再试
   ULONGLONG delayMs = (ok ? 900000ULL : 300000ULL) + SampleJitter();
   g_nextSampleTick = GetTickCount64() + delayMs;
-  LogLine(L"[监控] 下次采样：" + std::to_wstring(delayMs / 60000ULL) + L" 分钟后");
+  LogLine(L"[监控] 下次采样：" + std::to_wstring(delayMs / 60000ULL) + L" 分 " +
+          std::to_wstring((delayMs / 1000ULL) % 60ULL) + L" 秒（" +
+          std::to_wstring(delayMs) + L" ms）后");
   InterlockedExchange(&g_sampleBusy, 0);
   return 0;
 }
