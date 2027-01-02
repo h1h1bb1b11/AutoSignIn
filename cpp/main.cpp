@@ -89,7 +89,8 @@ static std::wstring g_expireText = L"积分监控：等待首次采样…";
 static std::wstring g_usageText = L"";
 static COLORREF g_expireColor = RGB(110, 110, 110);
 static volatile LONG g_sampleBusy = 0;
-static ULONGLONG g_nextSampleTick = 0;   // 0 = 启动后立即采一次
+static ULONGLONG g_nextTraeTick = 0;     // Trae 下一次查询时间（0 = 启动后立即查）
+static ULONGLONG g_nextWbTick = 0;       // WorkBuddy 下一次查询时间（独立随机）
 static bool g_warnedTrae = false;        // 本轮登录失效已提醒过，成功采样后复位
 static bool g_warnedWb = false;
 
@@ -1812,89 +1813,34 @@ static bool QueryWbCredits(CreditSample& s, bool& authFail, std::wstring& err) {
   return true;
 }
 
-static bool DoCreditSample() {
-  SYSTEMTIME now;
-  GetLocalTime(&now);
+static CreditSample g_lastSample;              // 两侧最近一次查到的值，用来合并成一条记录
+static bool g_haveTrae = false, g_haveWb = false;
+static volatile LONG g_traeQBusy = 0, g_wbQBusy = 0;
+
+// 只查一侧（Trae 或 WorkBuddy）：查到的值和另一侧最近一次的值合并后入库
+static bool DoSideQuery(bool trae) {
   CreditSample s;
-  s.t = now;
-
-  bool traeAuthFail = false, wbAuthFail = false;
-  std::wstring traeErr, wbErr;
-  bool traeOk = QueryTraeUsage(s, traeAuthFail, traeErr);
-  bool wbOk = QueryWbCredits(s, wbAuthFail, wbErr);
-  bool anyOk = traeOk || wbOk;
-
-  std::wstring expireText, usageText, warnText;
-  COLORREF col = RGB(110, 110, 110);
-
-  if (!anyOk) {
-    expireText = L"积分监控：查询失败（" + (traeErr.empty() ? wbErr : traeErr) + L"）";
-    usageText = L"";
-    LogLine(L"[监控] 采样失败 Trae(" + traeErr + L") WorkBuddy(" + wbErr + L")");
-  } else {
-    long long nowMs = SysTimeToUnixMs(now);
-    long long best = 0;
-    bool traeWins = false;
-    if (s.traeExpireMs > nowMs && (best == 0 || s.traeExpireMs < best)) { best = s.traeExpireMs; traeWins = true; }
-    if (s.wbExpireMs > nowMs && (best == 0 || s.wbExpireMs < best)) { best = s.wbExpireMs; traeWins = false; }
-
-    if (best > 0) {
-      int daysLeft = (int)((best - nowMs) / 86400000LL);
-      wchar_t buf[180];
-      if (traeWins) {
-        swprintf(buf, 180, L"最快过期：Trae %ls 积分将于 %ls 到期",
-                 FmtAmount(s.traeExpiring).c_str(), MsToDate(best).c_str());
-      } else {
-        double wbFirstRemain = s.wbPacks.empty() ? 0 : s.wbPacks[0].remain;
-        swprintf(buf, 180, L"最快过期：WorkBuddy %ls 积分将于 %ls 到期",
-                 FmtAmount(wbFirstRemain).c_str(), MsToDate(best).c_str());
-      }
-      expireText = buf;
-      col = (daysLeft <= 7) ? RGB(192, 57, 43) : RGB(200, 110, 0);
-      expireText += L"（点击看明细）";
-    } else {
-      expireText = L"最快过期：两边暂时都没有到期时间";
-    }
-
-    std::wstring summary = L"";
-    if (traeOk) summary += L"Trae 余额 " + FmtAmount(s.traeBalance) + L" / " + FmtAmount(s.traeQuota);
-    else summary += L"Trae 余额未知";
-    if (s.wbRemain > 0) {
-      summary += L" ｜ WorkBuddy 剩余 " + FmtAmount(s.wbRemain);
-      if (s.wbBenefitRemain > 0) summary += L"（奖励 " + FmtAmount(s.wbBenefitRemain) + L"）";
-    } else if (wbOk) {
-      summary += L" ｜ WorkBuddy 积分 " + std::to_wstring(s.wbCredits);
-    } else {
-      summary += L" ｜ WorkBuddy 未知";
-    }
-    usageText = summary + L" ｜ 更新 " +
-                (now.wHour < 10 ? L"0" : L"") + std::to_wstring(now.wHour) + L":" +
-                (now.wMinute < 10 ? L"0" : L"") + std::to_wstring(now.wMinute);
-    LogLine(L"[监控] " + usageText);
-  }
-
-  // 只有两侧都成功才落盘/入库，避免一边失败时记录里出现假的 0
-  if (traeOk && wbOk) AppendCsv(s);
-
   {
     std::lock_guard<std::mutex> lock(g_mtx);
-    if (traeOk && wbOk) g_samples.push_back(s);
-    g_traePacks = s.traePacks;
-    g_wbPacks = s.wbPacks;
-    g_expireText = expireText;
-    g_usageText = usageText;
-    g_expireColor = col;
+    s = g_lastSample;
   }
+  SYSTEMTIME now;
+  GetLocalTime(&now);
+  s.t = now;
+
+  bool authFail = false;
+  std::wstring err;
+  bool ok = trae ? QueryTraeUsage(s, authFail, err) : QueryWbCredits(s, authFail, err);
 
   // 登录失效提醒：置顶弹窗，每轮失效只提醒一次
-  if (traeAuthFail && !g_warnedTrae) {
+  if (authFail && trae && !g_warnedTrae) {
     g_warnedTrae = true;
     std::lock_guard<std::mutex> lock(g_mtx);
     g_authWarnText = L"Trae 的登录态已失效，查不到剩余积分了。\n\n"
                      L"请打开 Trae 重新登录，之后会自动恢复查询。";
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_AUTHWARN, 0, 0);
   }
-  if (wbAuthFail && !g_warnedWb) {
+  if (authFail && !trae && !g_warnedWb) {
     g_warnedWb = true;
     std::lock_guard<std::mutex> lock(g_mtx);
     g_authWarnText = L"WorkBuddy 的登录态已失效，查不到剩余积分了。\n\n"
@@ -1902,11 +1848,90 @@ static bool DoCreditSample() {
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_AUTHWARN, 0, 0);
   }
 
+  if (!ok) {
+    std::wstring who = trae ? L"Trae" : L"WorkBuddy";
+    LogLine(L"[监控] " + who + L" 查询失败：" + err);
+    std::lock_guard<std::mutex> lock(g_mtx);
+    g_usageText = who + L" 查询失败：" + err;
+    if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
+    return false;
+  }
+
+  bool haveTrae, haveWb;
+  {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    g_lastSample = s;
+    if (trae) { g_haveTrae = true; g_warnedTrae = false; }
+    else      { g_haveWb = true;   g_warnedWb = false; }
+    haveTrae = g_haveTrae;
+    haveWb = g_haveWb;
+  }
+  // 两侧都拿到过数据、且这条记录里两侧都不是空值才落盘/入库，避免出现假的 0
+  bool rowOk = haveTrae && haveWb && s.traeQuota > 0 && (s.wbRemain > 0 || s.wbCredits > 0);
+  if (rowOk) AppendCsv(s);
+
+  std::wstring expireText, usageText;
+  COLORREF col = RGB(110, 110, 110);
+
+  long long nowMs = SysTimeToUnixMs(now);
+  long long best = 0;
+  bool traeWins = false;
+  if (s.traeExpireMs > nowMs && (best == 0 || s.traeExpireMs < best)) { best = s.traeExpireMs; traeWins = true; }
+  if (s.wbExpireMs > nowMs && (best == 0 || s.wbExpireMs < best)) { best = s.wbExpireMs; traeWins = false; }
+  if (best > 0) {
+    int daysLeft = (int)((best - nowMs) / 86400000LL);
+    wchar_t buf[180];
+    if (traeWins) {
+      swprintf(buf, 180, L"最快过期：Trae %ls 积分将于 %ls 到期",
+               FmtAmount(s.traeExpiring).c_str(), MsToDate(best).c_str());
+    } else {
+      double wbFirstRemain = s.wbPacks.empty() ? 0 : s.wbPacks[0].remain;
+      swprintf(buf, 180, L"最快过期：WorkBuddy %ls 积分将于 %ls 到期",
+               FmtAmount(wbFirstRemain).c_str(), MsToDate(best).c_str());
+    }
+    expireText = buf;
+    col = (daysLeft <= 7) ? RGB(192, 57, 43) : RGB(200, 110, 0);
+    expireText += L"（点击看明细）";
+  } else {
+    expireText = L"最快过期：两边暂时都没有到期时间";
+  }
+
+  std::wstring summary = L"Trae 余额 " +
+      (haveTrae ? FmtAmount(s.traeBalance) + L" / " + FmtAmount(s.traeQuota) : L"未知");
+  if (haveWb && s.wbRemain > 0) {
+    summary += L" ｜ WorkBuddy 剩余 " + FmtAmount(s.wbRemain);
+    if (s.wbBenefitRemain > 0) summary += L"（奖励 " + FmtAmount(s.wbBenefitRemain) + L"）";
+  } else if (haveWb) {
+    summary += L" ｜ WorkBuddy 积分 " + std::to_wstring(s.wbCredits);
+  } else {
+    summary += L" ｜ WorkBuddy 未知";
+  }
+  usageText = summary + L" ｜ 更新 " +
+              (now.wHour < 10 ? L"0" : L"") + std::to_wstring(now.wHour) + L":" +
+              (now.wMinute < 10 ? L"0" : L"") + std::to_wstring(now.wMinute);
+  LogLine(L"[监控] " + usageText);
+
+  {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    if (rowOk) g_samples.push_back(s);
+    if (trae) g_traePacks = s.traePacks;
+    else      g_wbPacks = s.wbPacks;
+    g_expireText = expireText;
+    g_usageText = usageText;
+    g_expireColor = col;
+  }
   if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REFRESH, 0, 0);
-  return anyOk;
+  return true;
 }
 
-// 采样间隔 15 分钟，再叠 0~7 分钟随机抖动，避免每次都在整刻上打扰接口
+// 两侧各查一次（启动时、手动「查询余额」用）
+static bool DoCreditSample() {
+  bool a = DoSideQuery(true);
+  bool b = DoSideQuery(false);
+  return a || b;
+}
+
+
 // 0~7 分钟随机延迟，毫秒精度（不是整分钟跳）
 static ULONGLONG SampleJitter() {
   static bool seeded = false;
@@ -1915,21 +1940,50 @@ static ULONGLONG SampleJitter() {
   return r % (7ULL * 60000ULL + 1);
 }
 
+// 下一次查询的间隔：成功 15 分钟 / 失败 5 分钟，各自再叠一次随机抖动
+static ULONGLONG NextQueryDelay(bool ok) {
+  return (ok ? 900000ULL : 300000ULL) + SampleJitter();
+}
+
+static void LogNextQuery(const wchar_t* who, ULONGLONG ms) {
+  LogLine(std::wstring(L"[监控] 下次") + who + L"查询：" + std::to_wstring(ms / 60000ULL) + L" 分 " +
+          std::to_wstring((ms / 1000ULL) % 60ULL) + L" 秒（" + std::to_wstring(ms) + L" ms）后");
+}
+
 static DWORD WINAPI SampleProc(LPVOID) {
   bool ok = DoCreditSample();
-  // 成功：15 分钟 + 随机抖动；失败：5 分钟后再试
-  ULONGLONG delayMs = (ok ? 900000ULL : 300000ULL) + SampleJitter();
-  g_nextSampleTick = GetTickCount64() + delayMs;
-  LogLine(L"[监控] 下次采样：" + std::to_wstring(delayMs / 60000ULL) + L" 分 " +
-          std::to_wstring((delayMs / 1000ULL) % 60ULL) + L" 秒（" +
-          std::to_wstring(delayMs) + L" ms）后");
+  // 两侧各自重新排期，各用一个独立随机值
+  ULONGLONG d1 = NextQueryDelay(ok), d2 = NextQueryDelay(ok);
+  g_nextTraeTick = GetTickCount64() + d1;
+  g_nextWbTick   = GetTickCount64() + d2;
+  LogNextQuery(L" Trae ", d1);
+  LogNextQuery(L" WorkBuddy ", d2);
   InterlockedExchange(&g_sampleBusy, 0);
   return 0;
 }
 
-static void StartCreditSample() {
-  StartThread(SampleProc, &g_sampleBusy);
+// 只查 Trae 的计时线
+static DWORD WINAPI TraeQueryProc(LPVOID) {
+  bool ok = DoSideQuery(true);
+  ULONGLONG delay = NextQueryDelay(ok);
+  g_nextTraeTick = GetTickCount64() + delay;
+  LogNextQuery(L" Trae ", delay);
+  InterlockedExchange(&g_traeQBusy, 0);
+  return 0;
 }
+
+// 只查 WorkBuddy 的计时线
+static DWORD WINAPI WbQueryProc(LPVOID) {
+  bool ok = DoSideQuery(false);
+  ULONGLONG delay = NextQueryDelay(ok);
+  g_nextWbTick = GetTickCount64() + delay;
+  LogNextQuery(L" WorkBuddy ", delay);
+  InterlockedExchange(&g_wbQBusy, 0);
+  return 0;
+}
+
+static void StartTraeQuery() { StartThread(TraeQueryProc, &g_traeQBusy); }
+static void StartWbQuery()   { StartThread(WbQueryProc, &g_wbQBusy); }
 
 // 手动「查询余额」：立刻查一次，结果写进 credit_history.csv（数据库），并刷新顶部余额与走势图
 static void StartManualQuery() {
@@ -3026,8 +3080,15 @@ static void TickSchedule() {
     StartBuddy();
   }
 
-  // 积分监控：每 15 分钟采样一次（额外 0~7 分钟随机抖动）
-  if (GetTickCount64() >= g_nextSampleTick) StartCreditSample();
+  // 积分监控：Trae 与 WorkBuddy 各自独立计时、各自独立随机抖动
+  // 首次（两个时间点都还是 0）先两边合查一次，建立各自的下次时间，避免两条线抢跑
+  if (g_nextTraeTick == 0 && g_nextWbTick == 0) {
+    StartThread(SampleProc, &g_sampleBusy);
+  } else {
+    ULONGLONG tickNow = GetTickCount64();
+    if (tickNow >= g_nextTraeTick) StartTraeQuery();
+    if (tickNow >= g_nextWbTick) StartWbQuery();
+  }
 
   // 被限流的模块：先显示倒计时，到点自己再打一次（还失败就再排一次）
   ULONGLONG now = GetTickCount64();
@@ -3475,7 +3536,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
       LoadCsv();          // 历史积分记录加载进内存，供走势图使用
       SetTimer(hwnd, 1, 1000, NULL);
-      TickSchedule();     // g_nextSampleTick 为 0，首个 tick 会触发一次积分采样
+      TickSchedule();     // 两个计时点都是 0，首个 tick 会各查一次 Trae / WorkBuddy
       return 0;
     }
 
