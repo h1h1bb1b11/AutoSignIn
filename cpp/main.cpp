@@ -1598,19 +1598,19 @@ static void LoadCsv() {
                      &s.traeBalance, &s.traeQuota, &s.traeExpiring,
                      &s.traeExpireMs, &s.wbCredits, &s.wbEndMs,
                      &s.wbRemain, &s.wbBenefitRemain);
-      if (n >= 11) loaded.push_back(s);
+      if (n >= 11) { if (s.traeQuota > 0) loaded.push_back(s); }
     } else if (commas == 7) {
       int n = sscanf(line.c_str(), "%d-%d-%d %d:%d,%lf,%lf,%lf,%lld,%lld,%lf,%lf",
                      &s.t.wYear, &s.t.wMonth, &s.t.wDay, &s.t.wHour, &s.t.wMinute,
                      &s.traeBalance, &s.traeQuota, &s.traeExpiring,
                      &s.traeExpireMs, &s.wbEndMs, &s.wbRemain, &s.wbBenefitRemain);
-      if (n >= 10) loaded.push_back(s);
+      if (n >= 10) { if (s.traeQuota > 0) loaded.push_back(s); }
     } else {
       int n = sscanf(line.c_str(), "%d-%d-%d %d:%d,%lf,%lf,%lf,%lld,%ld,%lld",
                      &s.t.wYear, &s.t.wMonth, &s.t.wDay, &s.t.wHour, &s.t.wMinute,
                      &s.traeBalance, &s.traeQuota, &s.traeExpiring,
                      &s.traeExpireMs, &s.wbCredits, &s.wbEndMs);
-      if (n >= 9) loaded.push_back(s);   // 旧记录没有 WorkBuddy 剩余，图表按无数据处理
+      if (n >= 9) { if (s.traeQuota > 0) loaded.push_back(s); }   // 旧记录没有 WorkBuddy 剩余，图表按无数据处理
     }
   }
   if (needMigrate && !loaded.empty()) WriteAllCsv(loaded);   // 顺手把表头/列改成新格式
